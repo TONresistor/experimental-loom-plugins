@@ -1,0 +1,314 @@
+import telegram
+import network
+import plugin
+import time
+
+state context = [:]
+state message = nil from telegram.messages.get(id: context.messageId)
+state domains = []
+state selected = ""
+state lookupRequest = 0
+state records = nil
+state walletDisplay = nil
+state destinations = [:]
+state status = ""
+state copiedRecord = ""
+
+func domainIn(token) {
+    let link = lower(trim(token))
+    let separator = indexOf(link, "://")
+    let target = separator < 0 ? link : substring(link, separator + 3)
+    let scheme = separator < 0 ? "" : substring(link, 0, separator)
+    let withoutPath = first(split(target, "/"))
+    let withoutQuery = first(split(withoutPath, "?"))
+    let host = first(split(withoutQuery, "#"))
+    return contains(["", "http", "https", "tonsite"], scheme) && count(host) <= 253 ?
+        regexExtract(host, "^(([a-z0-9][a-z0-9-]*[.])+ton)[.!?:]*$", 1) : nil
+}
+
+func domainsIn(text) {
+    let delimiters = ["\n", "\t", "<", ">", "(", ")", "[", "]", "{", "}", "\"", "'", ",", ";"]
+    let normalized = reduce(delimiters, lower(text), (value, delimiter) => replace(value, delimiter, " "))
+    let candidates = filter(split(normalized, " "), word => contains(word, ".ton"))
+    return unique(filter(map(candidates, word => domainIn(word)), name => name != nil))
+}
+
+func isNonBounceableWallet(address) = count(address) == 48 && regexMatches(address, "^(UQ|Uf)[a-zA-Z0-9_-]+$")
+
+func isSubdomain(domain) = count(split(domain, ".")) > 2
+
+func siteGatewayURL(domain) {
+    let labels = split(domain, ".")
+    let invalid = filter(labels, label => count(label) > 63 || !regexMatches(label, "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"))
+    let encoded = "sub--" + replace(replace(domain, "-", "-h"), ".", "-d")
+    let useEncoded = isSubdomain(domain) || startsWith(domain, "sub--")
+    return domainIn(domain) != domain || count(invalid) > 0 ? nil :
+        useEncoded ? (count(encoded) <= 63 ? "https://" + encoded + ".ton.resistance.dog" : nil) :
+        "https://" + domain + ".resistance.dog"
+}
+
+func subdomainRecords(entries, domain) {
+    let matching = filter(entries, item => item.name == domain)
+    let wallet = first(filter(matching, item => item.category == "6NRAUIc9uoZap8Fwq0zOZNkIOaNNz9bPcdFOAgVEOxs="))
+    let adnl = first(filter(matching, item => item.entry["@type"] == "dns.entryDataAdnlAddress"))
+    let storage = first(filter(matching, item => item.entry["@type"] == "dns.entryDataStorageAddress"))
+    let resolver = first(filter(matching, item => item.entry["@type"] == "dns.entryDataNextResolver"))
+    return count(matching) == 0 ? nil : [
+        "dns_wallet": wallet.entry.smc_address.account_address,
+        "dns_site_adnl": adnl.entry.adnl_address.adnl_address,
+        "dns_storage_bag_id": storage.entry.bag_id,
+        "dns_next_resolver": resolver.entry.resolver.account_address
+    ]
+}
+
+on change(name) {
+    if name == "message" {
+        domains = domainsIn(message.text ?? "")
+        let next = count(domains) == 1 ? first(domains) : (contains(domains, selected) ? selected : "")
+        if next != selected {
+            emit("select", next)
+        }
+    }
+}
+
+on select(domain) {
+    lookupRequest += 1
+    let request = lookupRequest
+    selected = domain
+    copiedRecord = ""
+    records = nil
+    walletDisplay = nil
+    destinations = [:]
+    status = domain == "" ? "" : "Looking up TON DNS…"
+    if domain == "" {
+        return
+    }
+    try {
+        let subdomain = isSubdomain(domain)
+        let url = subdomain ? "https://toncenter.com/api/v2/dnsResolve?domain=" + domain :
+            "https://toncenter.com/api/v3/dns/records?domain=" + domain + "&limit=1"
+        let response = jsonParse(await network.get(url))
+        let entries = subdomain ? response.result.entries : response.records
+        if lookupRequest == request {
+            if entries == nil {
+                status = "TON DNS lookup unavailable."
+            } else {
+                records = subdomain ? subdomainRecords(entries, domain) : first(entries)
+                status = records == nil ? "No records found by TON Center." : ""
+                let wallet = records.dns_wallet ?? ""
+                if wallet != "" {
+                    let friendly = response.address_book[wallet].user_friendly ?? wallet
+                    if isNonBounceableWallet(friendly) {
+                        walletDisplay = friendly
+                    } else {
+                        walletDisplay = "Non-bounceable format unavailable."
+                        if regexMatches(wallet, "^-?[0-9]+:[a-fA-F0-9]+$") ||
+                            (subdomain && count(wallet) == 48 && regexMatches(wallet, "^(EQ|Ef)[a-zA-Z0-9_-]+$")) {
+                            emit("formatWallet", request, domain, wallet)
+                        }
+                    }
+                }
+                if subdomain {
+                    destinations = ["adnl": records.dns_site_adnl, "storage": records.dns_storage_bag_id]
+                } else if records.dns_site_adnl != nil || records.dns_storage_bag_id != nil {
+                    emit("formatDestinations", request, domain)
+                }
+            }
+        }
+    } catch error {
+        if lookupRequest == request {
+            status = "TON DNS lookup unavailable."
+        }
+    }
+}
+
+on formatWallet(request, domain, wallet) {
+    try {
+        if isSubdomain(domain) {
+            await time.sleep(1100)
+        }
+        if lookupRequest != request {
+            return
+        }
+        let response = jsonParse(await network.get("https://toncenter.com/api/v2/detectAddress?address=" + wallet))
+        let friendly = response.result.non_bounceable.b64url ?? ""
+        if lookupRequest == request && isNonBounceableWallet(friendly) {
+            walletDisplay = friendly
+        }
+    } catch error {}
+}
+
+on formatDestinations(request, domain) {
+    if lookupRequest != request {
+        return
+    }
+    try {
+        let response = jsonParse(await network.get("https://toncenter.com/api/v2/dnsResolve?domain=" + domain))
+        if lookupRequest == request {
+            let entries = map(filter(response.result.entries ?? [], item => item.name == domain), item => item.entry)
+            let adnl = first(filter(entries, entry => entry["@type"] == "dns.entryDataAdnlAddress"))
+            let storage = first(filter(entries, entry => entry["@type"] == "dns.entryDataStorageAddress"))
+            destinations = ["adnl": adnl.adnl_address.adnl_address, "storage": storage.bag_id]
+        }
+    } catch error {}
+}
+
+on open(id) {
+    if endsWith(id, ".ton") {
+        emit("select", id)
+    }
+    let request = lookupRequest
+    if id == "send-grams" {
+        let wallet = walletDisplay ?? ""
+        if isNonBounceableWallet(wallet) {
+            try {
+                let opened = await plugin.openURL("https://t.me/sendgrams?to=" + wallet)
+                if opened == false && lookupRequest == request {
+                    status = "Telegram did not accept the Wallet link from this plugin."
+                }
+            } catch error {
+                if lookupRequest == request {
+                    status = "Telegram did not accept the Wallet link from this plugin."
+                }
+            }
+        } else {
+            status = "The non-bounceable wallet address is not available yet."
+        }
+    }
+    if id == "open-ton-site" {
+        let url = siteGatewayURL(selected)
+        if url == nil {
+            status = "This name cannot be opened through the TON Sites gateway."
+            return
+        }
+        try {
+            let allowed = await plugin.request("links:*")
+            if lookupRequest != request {
+                return
+            }
+            if allowed != true {
+                status = "Link permission is required to open TON Sites."
+                return
+            }
+            let opened = await plugin.openURL(url)
+            if opened == false && lookupRequest == request {
+                status = "Telegram could not open the TON Site."
+            }
+        } catch error {
+            if lookupRequest == request {
+                status = "Telegram could not open the TON Site."
+            }
+        }
+    }
+    if id == "register" {
+        try {
+            let labels = split(selected, ".")
+            let parent = labels[count(labels) - 2]
+            let opened = await plugin.openURL("https://dns.ton.org/#" + parent)
+            if opened == false && lookupRequest == request {
+                status = "Telegram could not open TON DNS."
+            }
+        } catch error {
+            if lookupRequest == request {
+                status = "Telegram could not open TON DNS."
+            }
+        }
+    }
+}
+
+on copyRecord(label, value) {
+    plugin.copyText(value)
+    copiedRecord = label
+}
+
+component DNSRecord(label, value) {
+    let canCopy = label != "Wallet" || isNonBounceableWallet(value)
+    VStack(spacing: 4, alignment: .leading) {
+        HStack {
+            Text(label).font(.row).color(.text)
+            Spacer()
+            if canCopy {
+                Text(copiedRecord == label ? "Copied" : "Copy")
+                    .font(.caption).color(.accent).id("copy-feedback-" + label)
+            }
+        }
+        Text(value).font(.caption).monospaced().color(.secondary).id("dns-record-" + label)
+    }.padding(h: 14, v: 10).fillWidth()
+        .pressColor(.highlight).disabled(!canCopy)
+        .onTap { if canCopy { emit("copyRecord", label, value) } }
+        .accessibility("Copy " + label, role: "button", value: value)
+        .id("copy-record-" + label)
+}
+
+Screen {
+    SectionGap()
+    if message == nil {
+        LoadingRow()
+    } else if count(domains) == 0 {
+        Text("No .ton domain in this message.")
+            .font(.body).color(.secondary).textAlign(.center).padding(20).fillWidth()
+    } else if count(domains) > 1 {
+        Header(text: "Choose a .ton domain")
+        Card {
+            for domain, index in slice(domains, 0, 20) key domain {
+                VStack(spacing: 0) {
+                    if index > 0 { RowSeparator() }
+                    Row(id: domain) {
+                        RowTitle(text: domain)
+                        Spacer()
+                        RowCheck(on: domain == selected)
+                    }
+                }
+            }
+        }
+        SectionGap()
+    }
+    if selected != "" {
+        Text(selected).font(size: 22, weight: .medium).color(.text)
+            .padding(h: 34, bottom: 12).fillWidth()
+
+        Card {
+            if records.dns_wallet != nil {
+                Row(id: "send-grams") {
+                    RowTitle(text: "Send Grams to " + selected, color: "accent")
+                    Spacer()
+                    RowNext()
+                }
+                RowSeparator()
+            }
+            Row(id: "open-ton-site") {
+                RowTitle(text: "Open TON Sites", color: "accent")
+                Spacer()
+                RowNext()
+            }
+            RowSeparator()
+            Row(id: "register") {
+                RowTitle(text: isSubdomain(selected) ? "Open parent in TON DNS" : "Open in TON DNS", color: "accent")
+                Spacer()
+                RowNext()
+            }
+        }
+        if status != "" {
+            Text(status).font(.caption).color(.secondary)
+                .padding(h: 34, top: 8).id("dns-status")
+        }
+        let dnsRecords = filter([
+            ["label": "Wallet", "value": walletDisplay],
+            ["label": destinations.adnl != nil ? "ADNL" : "ADNL (Base64)", "value": destinations.adnl ?? records.dns_site_adnl],
+            ["label": destinations.storage != nil ? "TON Storage" : "TON Storage (Base64)", "value": destinations.storage ?? records.dns_storage_bag_id],
+            ["label": "Next resolver", "value": records.dns_next_resolver]
+        ], record => record.value != nil && record.value != "")
+        if count(dnsRecords) > 0 {
+            SectionGap()
+            Header(text: "DNS records")
+            Card {
+                for record, index in slice(dnsRecords, 0, 4) key record.label {
+                    VStack(spacing: 0) {
+                        if index > 0 { RowSeparator() }
+                        DNSRecord(label: record.label, value: record.value)
+                    }
+                }
+            }
+        }
+    }
+}

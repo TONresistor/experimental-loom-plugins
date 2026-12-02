@@ -1,0 +1,51 @@
+{
+  "format": 1,
+  "id": "dev.tondns",
+  "name": "TON DNS",
+  "version": "0.1.0",
+  "author": "@zkproof",
+  "minimumEngineVersion": "1.0.0",
+  "documents": {
+    "main": "documents/main.loom"
+  },
+  "extensions": [
+    {
+      "point": "messageMenu",
+      "id": "tondns",
+      "document": "main",
+      "title": "TON DNS"
+    }
+  ],
+  "permissions": [
+    {
+      "id": "messages.read",
+      "required": true,
+      "reason": "Find .ton domains in the selected message."
+    },
+    {
+      "id": "network:toncenter.com",
+      "required": true,
+      "reason": "Look up public TON DNS records for the selected domain."
+    },
+    {
+      "id": "clipboard",
+      "required": true,
+      "reason": "Copy a DNS record when you click its row."
+    },
+    {
+      "id": "links:*",
+      "required": false,
+      "reason": "Allow links to any destination. TON DNS requests this only to open the selected site on the resistance.dog gateway when you click Open TON Sites."
+    },
+    {
+      "id": "links:dns.ton.org",
+      "required": true,
+      "reason": "Open the selected domain in the official TON DNS app."
+    },
+    {
+      "id": "links:t.me",
+      "required": true,
+      "reason": "Open the Telegram Wallet transfer form for the wallet resolved from TON DNS."
+    }
+  ]
+}
